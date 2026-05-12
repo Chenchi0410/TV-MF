@@ -69,26 +69,45 @@ class TRUSTVLForCausalLM(LlamaForCausalLM, TRUSTVLMetaForCausalLM):
         images: Optional[torch.FloatTensor] = None,
         image_sizes: Optional[List[List[int]]] = None,
         source_ids: Optional[torch.LongTensor] = None,
+        skip_qformer: bool = False,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
-        
+
         if inputs_embeds is None:
-            (
-                input_ids,
-                position_ids,
-                attention_mask,
-                past_key_values,
-                inputs_embeds,
-                labels
-            ) = self.prepare_inputs_labels_for_multimodal(
-                input_ids,
-                position_ids,
-                attention_mask,
-                past_key_values,
-                labels,
-                source_ids,
-                images,
-                image_sizes,
-            )
+            if skip_qformer and images is not None:
+                (
+                    input_ids,
+                    position_ids,
+                    attention_mask,
+                    past_key_values,
+                    inputs_embeds,
+                    labels
+                ) = self.prepare_inputs_labels_for_multimodal_skip_qformer(
+                    input_ids,
+                    position_ids,
+                    attention_mask,
+                    past_key_values,
+                    labels,
+                    images,
+                    image_sizes,
+                )
+            else:
+                (
+                    input_ids,
+                    position_ids,
+                    attention_mask,
+                    past_key_values,
+                    inputs_embeds,
+                    labels
+                ) = self.prepare_inputs_labels_for_multimodal(
+                    input_ids,
+                    position_ids,
+                    attention_mask,
+                    past_key_values,
+                    labels,
+                    source_ids,
+                    images,
+                    image_sizes,
+                )
 
         return super().forward(
             input_ids=input_ids,
@@ -110,31 +129,50 @@ class TRUSTVLForCausalLM(LlamaForCausalLM, TRUSTVLMetaForCausalLM):
         images: Optional[torch.Tensor] = None,
         image_sizes: Optional[torch.Tensor] = None,
         source_ids: Optional[torch.Tensor] = None,
+        skip_qformer: bool = False,
         **kwargs,
     ) -> Union[GenerateOutput, torch.LongTensor]:
         position_ids = kwargs.pop("position_ids", None)
         attention_mask = kwargs.pop("attention_mask", None)
         if "inputs_embeds" in kwargs:
-            raise NotImplementedError("`inputs_embeds` is not supported")
+            inputs_embeds = kwargs.pop("inputs_embeds")
 
         if images is not None:
-            (
-                inputs,
-                position_ids,
-                attention_mask,
-                _,
-                inputs_embeds,
-                _
-            ) = self.prepare_inputs_labels_for_multimodal(
-                inputs,
-                position_ids,
-                attention_mask,
-                None,
-                None,
-                source_ids,
-                images,
-                image_sizes=image_sizes
-            )
+            if skip_qformer:
+                (
+                    inputs,
+                    position_ids,
+                    attention_mask,
+                    _,
+                    inputs_embeds,
+                    _
+                ) = self.prepare_inputs_labels_for_multimodal_skip_qformer(
+                    inputs,
+                    position_ids,
+                    attention_mask,
+                    None,
+                    None,
+                    images,
+                    image_sizes=image_sizes
+                )
+            else:
+                (
+                    inputs,
+                    position_ids,
+                    attention_mask,
+                    _,
+                    inputs_embeds,
+                    _
+                ) = self.prepare_inputs_labels_for_multimodal(
+                    inputs,
+                    position_ids,
+                    attention_mask,
+                    None,
+                    None,
+                    source_ids,
+                    images,
+                    image_sizes=image_sizes
+                )
         else:
             inputs_embeds = self.get_model().embed_tokens(inputs)
         
@@ -158,6 +196,114 @@ class TRUSTVLForCausalLM(LlamaForCausalLM, TRUSTVLMetaForCausalLM):
         if image_sizes is not None:
             inputs['image_sizes'] = image_sizes
         return inputs
+
+    @torch.no_grad()
+    def generate_with_lookback(
+        self,
+        inputs: torch.LongTensor,
+        tokenizer,
+        images: torch.FloatTensor,
+        image_sizes=None,
+        source_ids=None,
+        max_new_tokens: int = 1024,
+        **kwargs,
+    ):
+        """Two-pass inference with conditional visual look-back.
+
+        Pass 1: Lightweight reasoning without QFormer, outputs JSON with look_back field.
+        Pass 2 (if look_back non-empty): Re-examines image with QFormer using the
+        look_back question for deeper inspection.
+
+        Returns (final_output_text, pass1_json, did_lookback).
+        """
+        import re
+        import json
+
+        # ── Pass 1: Lightweight inference (no QFormer) ──
+        pass1_output_ids = self.generate(
+            inputs=inputs,
+            images=images,
+            image_sizes=image_sizes,
+            skip_qformer=True,
+            max_new_tokens=max_new_tokens,
+            do_sample=kwargs.get("do_sample", False),
+            temperature=kwargs.get("temperature", 0),
+            top_p=kwargs.get("top_p", None),
+            num_beams=kwargs.get("num_beams", 1),
+            use_cache=True,
+        )
+        pass1_text = tokenizer.batch_decode(pass1_output_ids, skip_special_tokens=True)[0].strip()
+
+        # ── Parse JSON from Pass 1 output ──
+        look_back_question = ""
+        pass1_json = {}
+        try:
+            match = re.search(r'\{[^{}]*\}', pass1_text)
+            if match:
+                pass1_json = json.loads(match.group(0))
+                look_back_question = pass1_json.get("look_back", "").strip()
+        except (json.JSONDecodeError, AttributeError):
+            pass
+
+        # ── No look_back triggered: return Pass 1 result ──
+        if not look_back_question:
+            return pass1_text, pass1_json, False
+
+        # ── Pass 2: Deep inspection with QFormer ──
+        cached_features = getattr(self.model, '_cached_image_features_raw', None)
+        if cached_features is None:
+            _, cached_features = self.encode_images(images)
+
+        lookback_misinfo = self.run_qformer(cached_features, [look_back_question])
+
+        # Build Pass 2 prompt by appending to Pass 1 text
+        pass2_prompt_text = pass1_text.rstrip() + (
+            f"\n\nUSER: <image>\nBased on the previous analysis, {look_back_question}"
+            f"\nPlease provide your final judgment as JSON.\nASSISTANT:"
+        )
+
+        # Tokenize Pass 2 prompt
+        from llava.mm_utils import tokenizer_image_token
+        from llava.constants import IMAGE_TOKEN_INDEX
+
+        pass2_input_ids = tokenizer_image_token(
+            pass2_prompt_text, tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt"
+        ).unsqueeze(0).to(self.device)
+
+        # Build Pass 2 embeddings with override question
+        (
+            _inputs,
+            _pos_ids,
+            _attn_mask,
+            _,
+            pass2_inputs_embeds,
+            _labels,
+        ) = self.prepare_inputs_labels_for_multimodal(
+            pass2_input_ids,
+            None,
+            None,
+            None,
+            None,
+            source_ids,
+            images,
+            image_sizes=image_sizes,
+            override_question=[look_back_question],
+        )
+
+        pass2_output_ids = super().generate(
+            position_ids=_pos_ids,
+            attention_mask=_attn_mask,
+            inputs_embeds=pass2_inputs_embeds,
+            max_new_tokens=max_new_tokens,
+            do_sample=kwargs.get("do_sample", False),
+            temperature=kwargs.get("temperature", 0),
+            top_p=kwargs.get("top_p", None),
+            num_beams=kwargs.get("num_beams", 1),
+            use_cache=True,
+        )
+        pass2_text = tokenizer.batch_decode(pass2_output_ids, skip_special_tokens=True)[0].strip()
+
+        return pass2_text, pass1_json, True
 
 AutoConfig.register("trustvl_llama", TRUSTVLConfig)
 AutoModelForCausalLM.register(TRUSTVLConfig, TRUSTVLForCausalLM)

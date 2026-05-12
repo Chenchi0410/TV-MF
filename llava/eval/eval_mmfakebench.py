@@ -141,19 +141,34 @@ def eval_model(args, tokenizer, model, image_processor, context_len):
                 source_id = torch.tensor(1, dtype=torch.long)
             source_ids.append(source_id)
         source_ids = torch.stack(source_ids).to(model.device, dtype=torch.long)
-        with torch.inference_mode():
-            output_ids = model.generate(
+
+        if args.enable_lookback:
+            output_text, pass1_json, did_lookback = model.generate_with_lookback(
                 input_ids,
+                tokenizer=tokenizer,
                 images=images_tensor,
                 image_sizes=image_sizes,
                 source_ids=source_ids,
-                do_sample=True if args.temperature > 0 else False,
+                max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
                 top_p=args.top_p,
                 num_beams=args.num_beams,
-                max_new_tokens=args.max_new_tokens,
-                use_cache=True,
             )
+        else:
+            with torch.inference_mode():
+                output_ids = model.generate(
+                    input_ids,
+                    images=images_tensor,
+                    image_sizes=image_sizes,
+                    source_ids=source_ids,
+                    do_sample=True if args.temperature > 0 else False,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    num_beams=args.num_beams,
+                    max_new_tokens=args.max_new_tokens,
+                    use_cache=True,
+                )
+            output_text = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
     else:
         with torch.inference_mode():
             output_ids = model.generate(
@@ -167,8 +182,9 @@ def eval_model(args, tokenizer, model, image_processor, context_len):
                 max_new_tokens=args.max_new_tokens,
                 use_cache=True,
             )
+        output_text = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
 
-    outputs = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
+    outputs = output_text
     
     # print(outputs)
     
@@ -237,6 +253,17 @@ def main(args):
                 input_prompt = input_text.format(text=caption,
                                 direct_evidence='; '.join(input_direct_evidence),
                                 inverse_evidence='; '.join(input_inverse_evidence))
+
+            # Append JSON output instruction for lookback mode
+            if args.enable_lookback:
+                input_prompt += (
+                    " You must respond in JSON format: "
+                    '{"judgment": "Real or Fake", "reason": "brief explanation", '
+                    '"look_back": ""} '
+                    'If you want to re-examine the image more closely, set look_back to a specific question'
+                    ' about what to inspect (e.g., "Check if the face edges look natural").'
+                    ' Otherwise leave look_back empty.'
+                )
         else:
             input_text = "Task description: some rumormongers intentionally write fake news, manipulate images, or use images from other news events to make multimodal misinformation. Given a news text and a news image, you are responsible for judging whether the given text and image are both credible and faithfully represent the news event. For final judgement, you should output either 'Real' or 'Fake' depending on whether you think the given text and accompanying image are both truthful and consistent: 'Real' if the news is factually correct and the image faithfully represent the news text, or 'Fake' if the news is misleading, manipulated or the image is wrongly used in the news text. Your judgement must be either 'Real' or 'Fake'. \n\nCaption: {text} \n\nYour judgement:"
             input_prompt = input_text.format(text=caption)
@@ -253,7 +280,8 @@ def main(args):
             "temperature": 0,
             "top_p": None,
             "num_beams": 1,
-            "max_new_tokens": 1024
+            "max_new_tokens": 1024,
+            "enable_lookback": args.enable_lookback,
         })()
 
         answer = eval_model(eval_args, tokenizer, model, image_processor, context_len)
@@ -288,6 +316,8 @@ if __name__ == "__main__":
     parser.add_argument("--answers-file", type=str, default="./outputs/eval/MMFakeBench/answer_mmfakebench.jsonl")
     parser.add_argument("--num-chunks", type=int, default=1)
     parser.add_argument("--chunk-idx", type=int, default=0)
+    parser.add_argument("--enable-lookback", action="store_true", default=False,
+                        help="Enable two-pass visual look-back inference")
     
     args = parser.parse_args()
 

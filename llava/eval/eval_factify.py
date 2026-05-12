@@ -146,19 +146,35 @@ def eval_model(args, tokenizer, model, image_processor, context_len):
             source_id = torch.tensor(2, dtype=torch.long)
             source_ids.append(source_id)
         source_ids = torch.stack(source_ids).to(model.device, dtype=torch.long)
-        with torch.inference_mode():
-            output_ids = model.generate(
-                input_ids,
-                images=images_tensor,
-                image_sizes=image_sizes,
-                source_ids=source_ids,
-                do_sample=True if args.temperature > 0 else False,
-                temperature=args.temperature,
-                top_p=args.top_p,
-                num_beams=args.num_beams,
-                max_new_tokens=args.max_new_tokens,
-                use_cache=True,
-            )
+
+        if getattr(args, 'enable_lookback', False):
+            with torch.inference_mode():
+                output_text, _, _ = model.generate_with_lookback(
+                    input_ids,
+                    tokenizer=tokenizer,
+                    images=images_tensor,
+                    image_sizes=image_sizes,
+                    source_ids=source_ids,
+                    max_new_tokens=args.max_new_tokens,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    num_beams=args.num_beams,
+                )
+        else:
+            with torch.inference_mode():
+                output_ids = model.generate(
+                    input_ids,
+                    images=images_tensor,
+                    image_sizes=image_sizes,
+                    source_ids=source_ids,
+                    do_sample=True if args.temperature > 0 else False,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    num_beams=args.num_beams,
+                    max_new_tokens=args.max_new_tokens,
+                    use_cache=True,
+                )
+            output_text = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
     else:
         with torch.inference_mode():
             output_ids = model.generate(
@@ -173,10 +189,22 @@ def eval_model(args, tokenizer, model, image_processor, context_len):
                 use_cache=True,
             )
 
-    outputs = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
-    
-    # print(outputs)
-    
+    else:
+        with torch.inference_mode():
+            output_ids = model.generate(
+                input_ids,
+                images=images_tensor,
+                image_sizes=image_sizes,
+                do_sample=True if args.temperature > 0 else False,
+                temperature=args.temperature,
+                top_p=args.top_p,
+                num_beams=args.num_beams,
+                max_new_tokens=args.max_new_tokens,
+                use_cache=True,
+            )
+        output_text = tokenizer.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
+
+    outputs = output_text
     return outputs
 
 
@@ -277,6 +305,7 @@ if __name__ == "__main__":
     parser.add_argument("--answers-file", type=str, default="./outputs/eval/answer_factify2.jsonl")
     parser.add_argument("--num-chunks", type=int, default=1)
     parser.add_argument("--chunk-idx", type=int, default=0)
+    parser.add_argument("--enable-lookback", action="store_true", default=False)
     
     args = parser.parse_args()
 

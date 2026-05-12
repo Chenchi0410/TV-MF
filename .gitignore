@@ -15,7 +15,8 @@ dist
 # Editor
 .idea
 *.swp
-
+# openspec
+openspec/
 # Other
 .DS_Store
 wandb
@@ -30,5 +31,12 @@ ckpts*
 # DevContainer
 !.devcontainer/*
 
+#claude
+CLAUDE.md
+AGENTS.md
+.claude/
 # Demo
+#vicuna
+vicuna-7b-v1.5/
 serve_images/
+.gitnexus
